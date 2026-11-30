@@ -1,5 +1,4 @@
 import Link from "next/link";
-import { ContactForm } from "@/components/ContactForm";
 
 type Section = {
   id: string;
@@ -354,19 +353,6 @@ export default function AjudaPage() {
                 <p className="text-sm text-slate-600 leading-relaxed mt-2.5 pt-2.5 border-t border-slate-100">{f.a}</p>
               </details>
             ))}
-          </div>
-        </section>
-
-        {/* Contato */}
-        <section className="space-y-4">
-          <div>
-            <h2 className="font-bold text-slate-900 text-lg">Ainda com dúvida?</h2>
-            <p className="text-sm text-slate-500 mt-0.5">
-              Mande uma mensagem que a gente te ajuda.
-            </p>
-          </div>
-          <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-            <ContactForm />
           </div>
         </section>
       </div>

@@ -1,5 +1,5 @@
 import { createAdminClient } from "@/lib/supabase-admin";
-import { sendWhatsApp, sendWhatsAppImage, normalizeWhatsAppPhone } from "@/lib/whatsapp";
+import { sendWhatsApp, sendWhatsAppImage, normalizeWhatsAppPhone, phoneMatchKey } from "@/lib/whatsapp";
 
 export type BotState = "idle" | "menu" | "cobranca_lookup" | "human" | "faq_menu";
 export type BotSpecialAction = "schedule" | "charges" | "human" | "faq";
@@ -242,19 +242,20 @@ function buildFlowText(flow: BotFlow, businessName: string): string {
 export async function markOutboundSent(profileId: string, phone: string, text?: string): Promise<void> {
   try {
     const admin = createAdminClient();
-    const base = { profile_id: profileId, phone, last_outbound_at: new Date().toISOString() };
+    const key = phoneMatchKey(phone);
+    const base = { profile_id: profileId, phone, phone_key: key, last_outbound_at: new Date().toISOString() };
     const snippet = text ? normalizeSnippet(text) : "";
     if (snippet) {
       // Mantém os últimos ~12 textos que enviamos, para reconhecer os ecos.
       const { data } = await admin
         .from("bot_conversations")
         .select("last_outbound_texts")
-        .eq("profile_id", profileId).eq("phone", phone).single();
+        .eq("profile_id", profileId).eq("phone_key", key).single();
       const prev = (data?.last_outbound_texts as string[] | null) || [];
       const next = [...prev, snippet].slice(-12);
-      await admin.from("bot_conversations").upsert({ ...base, last_outbound_texts: next }, { onConflict: "profile_id,phone" });
+      await admin.from("bot_conversations").upsert({ ...base, last_outbound_texts: next }, { onConflict: "profile_id,phone_key" });
     } else {
-      await admin.from("bot_conversations").upsert(base, { onConflict: "profile_id,phone" });
+      await admin.from("bot_conversations").upsert(base, { onConflict: "profile_id,phone_key" });
     }
   } catch (e) {
     console.error("[whatsapp-bot] markOutboundSent falhou:", e);
@@ -270,11 +271,12 @@ export async function markOutboundSent(profileId: string, phone: string, text?: 
 //      atendimento humano que já está em andamento. Pausa em estado "human".
 export async function handleOwnerOutbound(profileId: string, phone: string, text?: string): Promise<void> {
   const admin = createAdminClient();
+  const key = phoneMatchKey(phone);
   const { data: conv } = await admin
     .from("bot_conversations")
     .select("last_outbound_at, last_outbound_texts, state, human_owner_engaged")
     .eq("profile_id", profileId)
-    .eq("phone", phone)
+    .eq("phone_key", key)
     .single();
 
   // Eco do NOSSO próprio envio: o texto bate com algo que o bot mandou há
@@ -295,8 +297,8 @@ export async function handleOwnerOutbound(profileId: string, phone: string, text
   // então handleBotMessage para de encaminhar cada mensagem do cliente pra
   // ele (senão vira spam de notificação numa conversa que ele já está vendo).
   await admin.from("bot_conversations").upsert(
-    { profile_id: profileId, phone, state: "human", last_message_at: new Date().toISOString(), fallback_count: 0, human_owner_engaged: true },
-    { onConflict: "profile_id,phone" }
+    { profile_id: profileId, phone, phone_key: key, state: "human", last_message_at: new Date().toISOString(), fallback_count: 0, human_owner_engaged: true },
+    { onConflict: "profile_id,phone_key" }
   );
   console.log("[whatsapp-bot] resposta manual do profissional detectada — bot pausado:", { profileId, phone });
 }
@@ -315,8 +317,8 @@ export async function handleClientMedia(profileId: string, phone: string, captio
 
   // Pausa a conversa para o atendimento humano (sem responder ao cliente).
   await admin.from("bot_conversations").upsert(
-    { profile_id: profileId, phone, state: "human", human_owner_engaged: true, last_message_at: new Date().toISOString(), fallback_count: 0 },
-    { onConflict: "profile_id,phone" }
+    { profile_id: profileId, phone, phone_key: phoneMatchKey(phone), state: "human", human_owner_engaged: true, last_message_at: new Date().toISOString(), fallback_count: 0 },
+    { onConflict: "profile_id,phone_key" }
   );
 
   const notifyPhone = (p.bot_notify_phone as string | null)?.trim();
@@ -339,8 +341,9 @@ export async function handleClientMedia(profileId: string, phone: string, captio
   }
 }
 
-export async function handleBotMessage(profileId: string, phone: string, text: string): Promise<void> {
+export async function handleBotMessage(profileId: string, phone: string, text: string, msgId?: string): Promise<void> {
   const admin = createAdminClient();
+  const phoneKey = phoneMatchKey(phone);
   const { data: _raw } = await admin.from("profiles").select("*").eq("id", profileId).single();
   if (!_raw) { console.warn("[whatsapp-bot] perfil não encontrado:", profileId); return; }
   const p = _raw as unknown as Record<string, unknown>;
@@ -398,13 +401,22 @@ export async function handleBotMessage(profileId: string, phone: string, text: s
     }
   }
 
-  // Carregar conversa
+  // Carregar conversa (pela chave canônica — com/sem 9º dígito = mesma conversa)
   const { data: conv } = await admin
     .from("bot_conversations")
-    .select("state, last_message_at, last_outbound_at, fallback_count, current_flow, human_owner_engaged")
+    .select("state, last_message_at, last_outbound_at, fallback_count, current_flow, human_owner_engaged, last_in_msg_ids")
     .eq("profile_id", profileId)
-    .eq("phone", phone)
+    .eq("phone_key", phoneKey)
     .single();
+
+  // Dedup por ID: se já processamos ESTA mensagem (entrega dupla ou replay com
+  // o mesmo id), ignora. Blindagem extra além da trava de replay por horário.
+  const recentIds = (conv?.last_in_msg_ids as string[] | null) || [];
+  if (msgId && recentIds.includes(msgId)) {
+    console.log("[whatsapp-bot] ignorado — mensagem já processada (id duplicado)");
+    return;
+  }
+  const nextIds = msgId ? [...recentIds, msgId].slice(-25) : recentIds;
 
   const now = new Date();
   let state: BotState = "idle";
@@ -728,7 +740,7 @@ export async function handleBotMessage(profileId: string, phone: string, text: s
   }
 
   await admin.from("bot_conversations").upsert(
-    { profile_id: profileId, phone, state: newState, last_message_at: now.toISOString(), fallback_count: newFallbackCount, current_flow: newCurrentFlowId, human_owner_engaged: newOwnerEngaged },
-    { onConflict: "profile_id,phone" }
+    { profile_id: profileId, phone, phone_key: phoneKey, state: newState, last_message_at: now.toISOString(), fallback_count: newFallbackCount, current_flow: newCurrentFlowId, human_owner_engaged: newOwnerEngaged, last_in_msg_ids: nextIds },
+    { onConflict: "profile_id,phone_key" }
   );
 }

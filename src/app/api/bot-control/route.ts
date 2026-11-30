@@ -74,8 +74,8 @@ export async function POST(req: NextRequest) {
     } else {
       // Nenhuma conversa ainda — cria a linha já pausada no formato de envio.
       await admin.from("bot_conversations").upsert(
-        { profile_id: user.id, phone: normalizeWhatsAppPhone(rawPhone), state: "human", human_owner_engaged: true, fallback_count: 0, last_message_at: nowIso },
-        { onConflict: "profile_id,phone" }
+        { profile_id: user.id, phone: normalizeWhatsAppPhone(rawPhone), phone_key: key, state: "human", human_owner_engaged: true, fallback_count: 0, last_message_at: nowIso },
+        { onConflict: "profile_id,phone_key" }
       );
     }
     return NextResponse.json({ ok: true, paused: true });

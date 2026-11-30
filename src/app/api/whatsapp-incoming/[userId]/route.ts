@@ -199,7 +199,7 @@ export async function POST(
   console.log("[bot-incoming] processando mensagem", { userId });
 
   try {
-    await handleBotMessage(userId, phone, text);
+    await handleBotMessage(userId, phone, text, (key.id as string) || undefined);
     return NextResponse.json({ ok: true });
   } catch (e) {
     console.error("[bot-incoming] ERRO handleBotMessage:", e);

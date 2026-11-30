@@ -493,7 +493,13 @@ export default function CobrancasPage() {
     if (canRecur) {
       const { data: { user } } = await supabase.auth.getUser();
       if (user) {
-        const nextDue = nextDate(charge.due_date || today, charge.recurrence);
+        // Se a cobrança venceu e só foi paga depois (em atraso), a próxima data
+        // conta a partir do DIA DO RECEBIMENTO (hoje), não do vencimento antigo.
+        // Ex.: venceu 25/11, recebido 30/11 → próximo vence 30/12 (não 25/12).
+        // Em dia (ou adiantado): segue o vencimento normalmente. O lembrete
+        // automático acompanha a nova data (X dias antes — ver abaixo).
+        const recurBase = (charge.due_date && charge.due_date >= today) ? charge.due_date : today;
+        const nextDue = nextDate(recurBase, charge.recurrence);
         const nextRemaining = (charge.recurrence_remaining === null || charge.recurrence_remaining === undefined)
           ? null
           : charge.recurrence_remaining - 1;

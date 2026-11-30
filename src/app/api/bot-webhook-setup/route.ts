@@ -10,7 +10,7 @@ export async function POST(req: NextRequest) {
   const admin = createAdminClient();
   const { data: profile } = await admin
     .from("profiles")
-    .select("whatsapp_instance_id, whatsapp_token, bot_enabled")
+    .select("whatsapp_instance_id, whatsapp_token, bot_enabled, webhook_secret")
     .eq("id", user.id)
     .single();
 
@@ -29,7 +29,11 @@ export async function POST(req: NextRequest) {
 
   try {
     if (profile.bot_enabled) {
-      const webhookUrl = `${siteUrl}/api/whatsapp-incoming/${user.id}`;
+      // Segredo do webhook: gera uma vez e reusa. Vai na URL (?s=) e no header
+      // (x-webhook-secret) — o endpoint aceita qualquer um dos dois.
+      const secret = (profile.webhook_secret as string | null)
+        || (crypto.randomUUID() + crypto.randomUUID()).replace(/-/g, "");
+      const webhookUrl = `${siteUrl}/api/whatsapp-incoming/${user.id}?s=${secret}`;
 
       const res = await fetch(`${baseUrl}/webhook/set/${instanceName}`, {
         method: "POST",
@@ -40,6 +44,7 @@ export async function POST(req: NextRequest) {
             enabled: true,
             webhookByEvents: false,
             webhookBase64: false,
+            headers: { "x-webhook-secret": secret },
             events: ["MESSAGES_UPSERT"],
           },
         }),
@@ -55,11 +60,18 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({
           error: `Evolution API retornou ${res.status}`,
           detail: resData,
-          webhookUrl,
         }, { status: 502 });
       }
 
-      return NextResponse.json({ ok: true, enabled: true, webhookUrl, evolutionResponse: resData });
+      // ORDEM CRÍTICA (zero downtime): a Evolution já está configurada para
+      // enviar o segredo; só AGORA gravamos no banco, quando o endpoint passa a
+      // exigi-lo. Entre o set acima e este update, o endpoint ainda aceita sem
+      // segredo (webhook_secret NULL), então nenhuma mensagem é perdida.
+      if (!profile.webhook_secret) {
+        await admin.from("profiles").update({ webhook_secret: secret }).eq("id", user.id);
+      }
+
+      return NextResponse.json({ ok: true, enabled: true, secured: true, evolutionResponse: resData });
 
     } else {
       const res = await fetch(`${baseUrl}/webhook/set/${instanceName}`, {

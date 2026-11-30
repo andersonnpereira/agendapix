@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { createAdminClient } from "@/lib/supabase-admin";
 import { handleBotMessage, handleOwnerOutbound, handleClientMedia } from "@/lib/whatsapp-bot";
 
 function phoneFromJid(v: unknown): string | null {
@@ -87,6 +88,28 @@ export async function POST(
   const { userId } = params;
   if (!userId) {
     return NextResponse.json({ error: "userId ausente" }, { status: 400 });
+  }
+
+  // 🔐 Autenticação do webhook. O endpoint é público (a Evolution precisa
+  // chamá-lo), então validamos um segredo compartilhado. Se o perfil ainda não
+  // tem segredo (webhook_secret NULL), mantém o comportamento atual — nada
+  // quebra; a proteção passa a valer quando o Chatbot é (re)ativado em
+  // Configurações e o bot-webhook-setup grava o segredo. Responde 200 "skipped"
+  // em vez de 401 para a Evolution não marcar o webhook como falho/desativá-lo.
+  try {
+    const admin = createAdminClient();
+    const { data: prof } = await admin.from("profiles").select("webhook_secret").eq("id", userId).single();
+    const expected = (prof?.webhook_secret as string | null) || "";
+    if (expected) {
+      const provided = req.nextUrl.searchParams.get("s") || req.headers.get("x-webhook-secret") || "";
+      if (provided !== expected) {
+        console.warn("[bot-incoming] rejeitado — segredo do webhook inválido");
+        return NextResponse.json({ ok: true, skipped: "badSecret" });
+      }
+    }
+  } catch (e) {
+    // Falha ao checar o segredo não pode derrubar o recebimento — loga e segue.
+    console.error("[bot-incoming] erro ao validar segredo:", e);
   }
 
   let body: Record<string, unknown>;

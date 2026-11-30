@@ -398,22 +398,10 @@ export async function handleBotMessage(profileId: string, phone: string, text: s
     }
   }
 
-  // Horário de atendimento
-  if (p.bot_business_hours_enabled as boolean) {
-    const startHour = (p.bot_hours_start as number | null) ?? 8;
-    const endHour = (p.bot_hours_end as number | null) ?? 18;
-    const days = (p.bot_business_days as string[] | null) ?? ["seg","ter","qua","qui","sex"];
-    if (!isWithinBusinessHours(new Date(), startHour, endHour, days)) {
-      const awayMsg = (p.bot_away_message as string | null) || BOT_DEFAULTS.away;
-      await reply(awayMsg.replace(/\{negocio\}/g, businessName));
-      return;
-    }
-  }
-
   // Carregar conversa
   const { data: conv } = await admin
     .from("bot_conversations")
-    .select("state, last_message_at, fallback_count, current_flow, human_owner_engaged")
+    .select("state, last_message_at, last_outbound_at, fallback_count, current_flow, human_owner_engaged")
     .eq("profile_id", profileId)
     .eq("phone", phone)
     .single();
@@ -448,6 +436,27 @@ export async function handleBotMessage(profileId: string, phone: string, text: s
     }
     fallbackCount = (conv.fallback_count as number) ?? 0;
     currentFlowId = (conv.current_flow as string) || "main";
+  }
+
+  // Horário de atendimento — fora da janela, envia o aviso de ausência, MAS com
+  // três travas (o aviso de madrugada em 3x foi causado pela falta delas):
+  //   1) silêncio total se a conversa está em atendimento humano;
+  //   2) throttle: no máximo um aviso a cada 4h por conversa — várias mensagens
+  //      seguidas do cliente (ou replays) não viram spam;
+  //   3) a trava de replay no webhook já descarta mensagens antigas antes daqui.
+  if (p.bot_business_hours_enabled as boolean) {
+    const startHour = (p.bot_hours_start as number | null) ?? 8;
+    const endHour = (p.bot_hours_end as number | null) ?? 18;
+    const days = (p.bot_business_days as string[] | null) ?? ["seg","ter","qua","qui","sex"];
+    if (!isWithinBusinessHours(new Date(), startHour, endHour, days)) {
+      if (state === "human") return; // dono atendendo — não pisa por cima
+      const lastOutMs = conv?.last_outbound_at ? new Date(conv.last_outbound_at as string).getTime() : 0;
+      const AWAY_THROTTLE_MS = 4 * 60 * 60 * 1000;
+      if (Date.now() - lastOutMs < AWAY_THROTTLE_MS) return; // já avisou há pouco → silêncio
+      const awayMsg = (p.bot_away_message as string | null) || BOT_DEFAULTS.away;
+      await reply(awayMsg.replace(/\{negocio\}/g, businessName)); // reply já atualiza last_outbound_at (próximo throttle)
+      return;
+    }
   }
 
   const normalized = text.trim().toLowerCase();

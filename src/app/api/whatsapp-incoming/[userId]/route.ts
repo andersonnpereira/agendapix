@@ -109,6 +109,21 @@ export async function POST(
   const key = (data.key as Record<string, unknown>) || {};
   const remoteJid = (key.remoteJid as string) || "";
 
+  // ⛔ TRAVA DE REPLAY — não reagir a mensagens ANTIGAS. Quando a instância da
+  // Evolution reconecta (típico na virada da madrugada), ela RE-ENTREGA o
+  // histórico recente como novos eventos MESSAGES_UPSERT. Sem esta trava, o bot
+  // "responde" mensagens de horas atrás — foi exatamente o que disparou avisos
+  // de ausência às 00:34 para um cliente que não havia mandado nada. O campo
+  // messageTimestamp é o horário REAL da mensagem; se for muito antigo, é replay.
+  let msgTs = Number(data.messageTimestamp) || 0;
+  if (msgTs > 1e12) msgTs = Math.floor(msgTs / 1000); // caso venha em milissegundos
+  const ageSec = msgTs > 0 ? Math.floor(Date.now() / 1000) - msgTs : 0;
+  const STALE_SECONDS = 5 * 60;
+  if (msgTs > 0 && ageSec > STALE_SECONDS) {
+    console.log("[bot-incoming] ignorado — mensagem antiga (replay de reconexão):", { ageSec });
+    return NextResponse.json({ ok: true, skipped: "staleMessage", ageSec });
+  }
+
   // Rejeita o que NÃO é conversa 1-a-1: grupos (@g.us), comunidades,
   // newsletters (@newsletter) e status/broadcast. NÃO rejeita @lid — esse é
   // o novo endereçamento individual do WhatsApp (privacidade), e é justamente

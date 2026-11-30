@@ -1,14 +1,69 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase-server";
 import { createAdminClient } from "@/lib/supabase-admin";
+import { phoneMatchKey } from "@/lib/whatsapp";
 
-// GET /api/bot-debug — retorna diagnóstico completo do bot (requer login)
-export async function GET() {
+// Converte um ISO (UTC) para "DD/MM HH:MM" no horário de Brasília (UTC-3).
+function brt(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(new Date(iso).getTime() - 3 * 3600_000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
+// GET /api/bot-debug — diagnóstico do bot (requer login).
+// GET /api/bot-debug?phone=5511...  — além disso, audita um número: cobranças
+// (com histórico de envios convertido p/ horário de Brasília) e a conversa do
+// bot. Serve para rastrear de ONDE veio uma mensagem (cron, manual ou bot).
+export async function GET(req: NextRequest) {
   const supabase = createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ error: "Não autenticado" }, { status: 401 });
 
   const admin = createAdminClient();
+
+  // ── Auditoria de um número específico ──────────────────────────────────────
+  const phoneQ = req.nextUrl.searchParams.get("phone");
+  let phoneAudit: unknown = null;
+  if (phoneQ) {
+    const key = phoneMatchKey(phoneQ);
+    const { data: allCharges } = await admin
+      .from("charges")
+      .select("id, client_name, client_phone, description, status, due_date, auto_reminder, scheduled_reminder_at, last_auto_reminder_at, reminders_sent, send_history, created_at")
+      .eq("profile_id", user.id)
+      .order("created_at", { ascending: false })
+      .limit(2000);
+    const charges = (allCharges || []).filter((c) => phoneMatchKey(c.client_phone as string) === key);
+    const { data: allConvs } = await admin
+      .from("bot_conversations")
+      .select("phone, state, last_message_at, last_outbound_at, human_owner_engaged, fallback_count, current_flow, last_outbound_texts")
+      .eq("profile_id", user.id)
+      .limit(5000);
+    const convs = (allConvs || []).filter((c) => phoneMatchKey(c.phone as string) === key);
+    phoneAudit = {
+      match_key: key,
+      charges: charges.map((c) => ({
+        client_name: c.client_name,
+        description: c.description,
+        status: c.status,
+        due_date: c.due_date,
+        auto_reminder: c.auto_reminder,
+        scheduled_reminder_at_BRT: brt(c.scheduled_reminder_at as string | null),
+        last_auto_reminder_at_BRT: brt(c.last_auto_reminder_at as string | null),
+        reminders_sent: c.reminders_sent,
+        send_history_BRT: ((c.send_history as string[] | null) || []).map(brt),
+      })),
+      bot_conversation: convs.map((c) => ({
+        phone: c.phone,
+        state: c.state,
+        last_message_at_BRT: brt(c.last_message_at as string | null),
+        last_outbound_at_BRT: brt(c.last_outbound_at as string | null),
+        human_owner_engaged: c.human_owner_engaged,
+        fallback_count: c.fallback_count,
+        current_flow: c.current_flow,
+      })),
+    };
+  }
   const { data: _raw, error: profileErr } = await admin
     .from("profiles")
     .select("*")
@@ -58,9 +113,13 @@ export async function GET() {
       enabled: p.bot_enabled,
       trigger_mode: p.bot_trigger_mode || "keywords (padrão)",
       trigger_keywords: p.bot_trigger_keywords || "padrão",
+      business_hours_enabled: p.bot_business_hours_enabled ?? false,
+      business_hours: `${p.bot_hours_start ?? 8}h–${p.bot_hours_end ?? 18}h`,
+      human_timeout_hours: p.bot_human_timeout_hours ?? 24,
       flows_count: (flows as unknown[]).length,
       flows_ids: (flows as Array<{ id: string }>).map((f) => f.id),
     },
+    phone_audit: phoneAudit,
     whatsapp: {
       provider: p.whatsapp_provider || "evolution",
       instance_id: instanceName || "(não configurado)",

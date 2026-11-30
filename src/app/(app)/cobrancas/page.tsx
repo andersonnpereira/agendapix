@@ -43,6 +43,7 @@ type Profile = {
   msg_lembrete: string | null;
   msg_pix: string | null;
   msg_cobranca_vencida: string | null;
+  whatsapp_instance_id: string | null;
 };
 
 type ClientOption = {
@@ -131,6 +132,8 @@ export default function CobrancasPage() {
   const [reminderText, setReminderText] = useState("");
   const [reminderSendMode, setReminderSendMode] = useState<"now" | "schedule">("now");
   const [reminderScheduledAt, setReminderScheduledAt] = useState("");
+  const [paidConfirm, setPaidConfirm] = useState<Charge | null>(null);
+  const [paidConfirmText, setPaidConfirmText] = useState("");
   const [pixModal, setPixModal] = useState<Charge | null>(null);
   const [pixOptKey, setPixOptKey] = useState(true);
   const [pixOptLink, setPixOptLink] = useState(false);
@@ -171,7 +174,7 @@ export default function CobrancasPage() {
     if (!user) return;
 
     const [{ data: p }, { data: cls }] = await Promise.all([
-      supabase.from("profiles").select("id, pix_key, pix_key_type, pix_merchant_name, pix_merchant_city, payment_link, msg_lembrete, msg_pix, msg_cobranca_vencida").eq("id", user.id).single(),
+      supabase.from("profiles").select("id, pix_key, pix_key_type, pix_merchant_name, pix_merchant_city, payment_link, msg_lembrete, msg_pix, msg_cobranca_vencida, whatsapp_instance_id").eq("id", user.id).single(),
       supabase.from("clients").select("id, name, phone").eq("profile_id", user.id).eq("status", "ativo").order("name"),
     ]);
     setProfile(p);
@@ -330,7 +333,7 @@ export default function CobrancasPage() {
     }
   }
 
-  async function doSend(charge: Charge, message: string, type: "pix" | "lembrete") {
+  async function doSend(charge: Charge, message: string, type: "pix" | "lembrete", successMsg?: string) {
     setActionId(charge.id + (type === "pix" ? "-wa" : "-lembrete"));
     try {
       const res = await fetch("/api/whatsapp-charge", {
@@ -355,9 +358,10 @@ export default function CobrancasPage() {
         );
         setFlashSent(charge.id);
         setTimeout(() => setFlashSent(null), 5000);
-        showToast(type === "pix" ? "✅ Cobrança enviada pelo WhatsApp!" : "✅ Lembrete enviado!");
+        showToast(successMsg || (type === "pix" ? "✅ Cobrança enviada pelo WhatsApp!" : "✅ Lembrete enviado!"));
         setPixModal(null);
         setReminderModal(null);
+        setPaidConfirm(null);
       } else {
         const body = await res.json().catch(() => ({}));
         showToast(`Erro: ${body.error || "Falha ao enviar"}`);
@@ -542,7 +546,18 @@ export default function CobrancasPage() {
 
     setActionId(null);
     load();
-    showToast("✅ Cobrança marcada como paga!");
+    // Pergunta se quer avisar o cliente que o pagamento foi recebido e a
+    // renovação feita. Só oferece quando dá para enviar (tem telefone e o
+    // WhatsApp está conectado); caso contrário, só o toast de confirmação.
+    if (charge.client_phone && profile?.whatsapp_instance_id) {
+      const nome = (charge.client_name || "").trim().split(" ")[0] || "tudo bem";
+      setPaidConfirmText(
+        `Olá, ${nome}! ✅\n\nRecebemos o seu pagamento e sua renovação já está *ativa*. 🙌\n\nQualquer dúvida, é só chamar. Obrigado! 🙏`
+      );
+      setPaidConfirm(charge);
+    } else {
+      showToast("✅ Cobrança marcada como paga!");
+    }
   }
 
   function openEditModal(charge: Charge) {
@@ -1067,6 +1082,47 @@ export default function CobrancasPage() {
                 onClick={() => excluirCobranca(confirmDelete)}
               >
                 {actionId === confirmDelete + "-del" ? "..." : "Excluir"}
+              </button>
+            </div>
+          </div>
+        </div>
+        </ModalPortal>
+      )}
+
+      {/* Avisar o cliente que o pagamento foi recebido e a renovação feita */}
+      {paidConfirm && (
+        <ModalPortal>
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 p-4">
+          <div className="bg-white rounded-2xl w-full max-w-md p-5 space-y-4">
+            <div>
+              <h3 className="font-bold text-slate-900 text-lg">Pagamento recebido ✅</h3>
+              <p className="text-sm text-slate-500 mt-0.5">
+                Avisar <span className="font-medium text-slate-700">{paidConfirm.client_name || "o cliente"}</span> que o pagamento foi recebido e a renovação está feita?
+              </p>
+            </div>
+            <div>
+              <label className="label">Mensagem (pode editar)</label>
+              <textarea
+                className="input resize-none text-sm"
+                rows={5}
+                value={paidConfirmText}
+                onChange={(e) => setPaidConfirmText(e.target.value)}
+              />
+              <p className="text-xs text-slate-400 mt-1">Enviada pelo seu WhatsApp para {paidConfirm.client_phone}.</p>
+            </div>
+            <div className="flex gap-3">
+              <button
+                className="flex-1 btn border border-slate-200"
+                onClick={() => { setPaidConfirm(null); showToast("✅ Cobrança marcada como paga!"); }}
+              >
+                Agora não
+              </button>
+              <button
+                className="flex-1 btn-primary"
+                disabled={!paidConfirmText.trim() || actionId === paidConfirm.id + "-lembrete"}
+                onClick={() => doSend(paidConfirm, paidConfirmText, "lembrete", "✅ Cliente avisado do pagamento!")}
+              >
+                {actionId === paidConfirm.id + "-lembrete" ? "Enviando..." : "Enviar confirmação"}
               </button>
             </div>
           </div>
